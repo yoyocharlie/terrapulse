@@ -49,20 +49,24 @@ INSTALL_DIR="$(pick_install_dir)"
 mkdir -p "$INSTALL_DIR"
 INSTALLED_PATH="${INSTALL_DIR}/${BIN}"
 
+TMP_DIR=""
 installed=0
 if [ -n "$TARGET" ] && command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
   URL="https://github.com/${REPO}/releases/latest/download/${BIN}-${TARGET}.tar.gz"
   TMP_DIR="$(mktemp -d)"
-  trap 'rm -rf "$TMP_DIR"' EXIT
+  trap '[ -n "${TMP_DIR:-}" ] && rm -rf "$TMP_DIR"' EXIT
   say "Downloading ${BIN} (${TARGET})..."
   if curl -fsSL "$URL" -o "${TMP_DIR}/${BIN}.tar.gz" 2>/dev/null; then
     tar -xzf "${TMP_DIR}/${BIN}.tar.gz" -C "$TMP_DIR"
     if [ -f "${TMP_DIR}/${BIN}" ]; then
+      rm -f "$INSTALLED_PATH"
       mv "${TMP_DIR}/${BIN}" "$INSTALLED_PATH"
       chmod +x "$INSTALLED_PATH"
       installed=1
     fi
   fi
+  rm -rf "$TMP_DIR"
+  TMP_DIR=""
 fi
 
 if [ "$installed" -eq 0 ]; then
@@ -88,7 +92,26 @@ case ":${PATH}:" in
 esac
 
 if [ "$RUN_AFTER" -eq 1 ]; then
-  if [ -r /dev/tty ]; then
+  # Resolve the real PTY slave device (e.g. /dev/ttys003 on macOS) instead of /dev/tty:
+  # macOS kqueue (used by crossterm/mio) rejects /dev/tty with EINVAL.
+  TTY_DEV=""
+  if [ -t 1 ]; then
+    exec 3<&1
+    TTY_DEV="$(tty <&3 2>/dev/null)" || TTY_DEV=""
+    exec 3<&-
+  fi
+  if [ -z "$TTY_DEV" ] && [ -t 2 ]; then
+    TTY_DEV="$(tty <&2 2>/dev/null)" || TTY_DEV=""
+  fi
+  if [ -n "$TTY_DEV" ] && [ -c "$TTY_DEV" ] && [ -r "$TTY_DEV" ]; then
+    if [ -w "$TTY_DEV" ]; then
+      exec "$INSTALLED_PATH" <>"$TTY_DEV"
+    else
+      exec "$INSTALLED_PATH" <"$TTY_DEV"
+    fi
+  elif [ -t 0 ]; then
+    exec "$INSTALLED_PATH"
+  elif [ -r /dev/tty ]; then
     exec "$INSTALLED_PATH" </dev/tty
   else
     exec "$INSTALLED_PATH"

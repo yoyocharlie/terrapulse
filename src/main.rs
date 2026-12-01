@@ -367,26 +367,31 @@ fn main() -> io::Result<()> {
         let mut drag_dy_total = 0.0f64;
         let mut needs_immediate_render = false;
 
+        // crossterm's `use-dev-tty` backend skips checking its parser buffer and
+        // polling when given `Duration::ZERO` (crossterm-rs/crossterm#839), so
+        // use a 1ms floor for immediate polls and cap burst draining by wall time.
+        const POLL_IMMEDIATE: Duration = Duration::from_millis(1);
+
         loop {
             let since_render = last_render.elapsed();
             let timeout = if needs_immediate_render {
-                if since_render >= min_gap {
-                    Duration::from_millis(0)
-                } else {
-                    min_gap - since_render
-                }
-            } else if since_render >= frame_budget {
-                Duration::from_millis(0)
+                min_gap.saturating_sub(since_render)
             } else {
-                frame_budget - since_render
+                frame_budget.saturating_sub(since_render)
             };
 
-            if !event::poll(timeout)? {
+            if !event::poll(timeout.max(POLL_IMMEDIATE))? {
                 break;
             }
 
-            // Drain all currently buffered events in one non-blocking burst
-            while event::poll(Duration::from_millis(0))? {
+            // Drain all currently buffered events in one bounded burst
+            let burst_start = Instant::now();
+            let mut drained = 0usize;
+            while drained < 64
+                && burst_start.elapsed() < Duration::from_millis(6)
+                && event::poll(POLL_IMMEDIATE)?
+            {
+                drained += 1;
                 match event::read()? {
                     Event::Resize(w, h) => {
                         canvas.resize((w as usize).max(40), (h as usize).max(16));

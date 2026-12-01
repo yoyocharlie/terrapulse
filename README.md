@@ -73,6 +73,7 @@ Also includes a live **Solar & Magnetosphere** HUD (NOAA GOES X-ray flare class,
 
 ```text
 terrapulse [OPTIONS]
+terrapulse uninstall [-y|--yes]
 
   --lat <DEG>          Set initial/home latitude (-85..85)
   --lon <DEG>          Set initial/home longitude (-180..180)
@@ -84,6 +85,14 @@ terrapulse [OPTIONS]
   --snapshot[=WxH]     Render one ANSI frame to stdout and exit
   --wait <SECS>        Seconds to warm up live feeds before --snapshot
 ```
+
+## Uninstall
+
+```sh
+terrapulse uninstall
+```
+
+Pass `-y` / `--yes` to skip the confirmation prompt. TERRAPULSE stores no config or cache files on disk.
 
 ## Building From Source
 

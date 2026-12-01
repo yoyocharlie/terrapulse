@@ -1,6 +1,6 @@
 [package]
 name = "terrapulse"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Real-time planetary telemetry 3D globe in the terminal"
 license = "MIT"

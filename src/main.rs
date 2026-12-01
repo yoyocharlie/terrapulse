@@ -15,11 +15,23 @@ use crossterm::{cursor, execute};
 use geo::EarthAssets;
 use globe::{render_globe, GlobeViewport, LayerToggles, LightingMode, LockedMarker};
 use math::{haversine_km, Camera};
-use std::io::{self, Write};
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use telemetry::TelemetryHub;
 use ui::{build_feed_items, fmt_lat, fmt_lon, render_hud, FeedFilter, FeedItem, FollowMode, HudLayout};
 
+#[derive(Debug, PartialEq)]
+enum Command {
+    Run(CliArgs),
+    Uninstall { yes: bool },
+    Help,
+    UninstallHelp,
+}
+
+#[derive(Debug, PartialEq)]
 struct CliArgs {
     lat: Option<f64>,
     lon: Option<f64>,
@@ -48,15 +60,36 @@ impl Default for CliArgs {
     }
 }
 
-fn parse_args() -> Result<CliArgs, String> {
+fn parse_args() -> Result<Command, String> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from<I>(args: I) -> Result<Command, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut args = args.into_iter().peekable();
+    if matches!(args.peek().map(|s| s.as_str()), Some("uninstall")) {
+        args.next();
+        let mut yes = false;
+        for a in args {
+            match a.as_str() {
+                "-y" | "--yes" => yes = true,
+                "-h" | "--help" => return Ok(Command::UninstallHelp),
+                other => {
+                    return Err(format!(
+                        "unknown option for uninstall: {other} (try 'terrapulse uninstall --help')"
+                    ))
+                }
+            }
+        }
+        return Ok(Command::Uninstall { yes });
+    }
+
     let mut cfg = CliArgs::default();
-    let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
-            "-h" | "--help" => {
-                print_help();
-                std::process::exit(0);
-            }
+            "-h" | "--help" => return Ok(Command::Help),
             "--lat" => {
                 let v = args.next().ok_or("--lat requires a value")?;
                 cfg.lat = Some(v.parse::<f64>().map_err(|_| "invalid --lat")?);
@@ -99,7 +132,7 @@ fn parse_args() -> Result<CliArgs, String> {
             other => return Err(format!("unknown argument: {other} (try --help)")),
         }
     }
-    Ok(cfg)
+    Ok(Command::Run(cfg))
 }
 
 fn print_help() {
@@ -109,6 +142,10 @@ TERRAPULSE — Real-Time Planetary Telemetry 3D Globe in the Terminal
 
 USAGE:
   terrapulse [OPTIONS]
+  terrapulse uninstall [-y|--yes]
+
+COMMANDS:
+  uninstall            Remove the installed terrapulse binary
 
 OPTIONS:
   --lat <DEG>          Set initial/home latitude  (-85..85)
@@ -135,6 +172,108 @@ CONTROLS (IN APP):
   Enter                        Fly & lock reticle onto selected event
   m / t / Tab / ? / q          Filter / Solar mode / HUD / Help / Quit"
     );
+}
+
+fn print_uninstall_help() {
+    println!(
+        "\
+USAGE:
+  terrapulse uninstall [OPTIONS]
+
+Remove the installed terrapulse binary (terrapulse stores no config or cache files).
+
+OPTIONS:
+  -y, --yes    Skip confirmation prompt
+  -h, --help   Show this help message"
+    );
+}
+
+fn find_other_binaries_on_path(removed: &Path, path_var: Option<&OsStr>) -> Vec<PathBuf> {
+    let Some(path_var) = path_var else {
+        return Vec::new();
+    };
+    let bin_name = if cfg!(windows) {
+        "terrapulse.exe"
+    } else {
+        "terrapulse"
+    };
+    let mut found = Vec::new();
+    for dir in std::env::split_paths(path_var) {
+        let candidate = dir.join(bin_name);
+        if candidate == removed || !candidate.is_file() {
+            continue;
+        }
+        let resolved = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+        if resolved != removed && !found.iter().any(|p: &PathBuf| p == &candidate || p == &resolved)
+        {
+            found.push(candidate);
+        }
+    }
+    found
+}
+
+fn uninstall_binary(
+    target: &Path,
+    yes: bool,
+    color: bool,
+    reader: &mut impl BufRead,
+    out: &mut impl Write,
+) -> io::Result<bool> {
+    let badge = if color { "\x1b[1;36m◈\x1b[0m" } else { "◈" };
+    if !yes {
+        write!(out, "{badge} Remove {}? [y/N] ", target.display())?;
+        out.flush()?;
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let answer = line.trim().to_ascii_lowercase();
+        if answer != "y" && answer != "yes" {
+            writeln!(out, "Uninstall cancelled.")?;
+            return Ok(false);
+        }
+    }
+    fs::remove_file(target)?;
+    writeln!(out, "{badge} Removed {}", target.display())?;
+    writeln!(out, "{badge} terrapulse has been uninstalled.")?;
+    Ok(true)
+}
+
+fn run_uninstall(yes: bool) -> io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let color_out = io::stdout().is_terminal();
+    let color_err = io::stderr().is_terminal();
+    let err_badge = if color_err { "\x1b[1;31m✗\x1b[0m" } else { "✗" };
+
+    match uninstall_binary(&exe, yes, color_out, &mut io::stdin().lock(), &mut io::stdout()) {
+        Ok(true) => {
+            let others = find_other_binaries_on_path(&exe, std::env::var_os("PATH").as_deref());
+            for other in others {
+                println!(
+                    "  Note: another terrapulse binary still exists at {} (run it with 'uninstall' to remove it too).",
+                    other.display()
+                );
+            }
+            Ok(())
+        }
+        Ok(false) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            #[cfg(windows)]
+            {
+                eprintln!("{err_badge} Could not delete running executable {}", exe.display());
+                eprintln!("  Remove it manually with: Remove-Item \"{}\"", exe.display());
+            }
+            #[cfg(not(windows))]
+            {
+                let escaped = exe.to_string_lossy().replace('\'', "'\\''");
+                eprintln!("{err_badge} Permission denied removing {}", exe.display());
+                eprintln!("  Try: sudo rm -f '{escaped}'");
+            }
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("{err_badge} Failed to remove {}: {e}", exe.display());
+            std::process::exit(1);
+        }
+    }
 }
 
 // Enable click + button-drag + scroll wheel + SGR encoding ONLY (no ?1003h hover spam!)
@@ -220,7 +359,16 @@ fn toggle_layer(layers: &mut LayerToggles, num: usize) -> Option<&'static str> {
 
 fn main() -> io::Result<()> {
     let cfg = match parse_args() {
-        Ok(c) => c,
+        Ok(Command::Run(c)) => c,
+        Ok(Command::Uninstall { yes }) => return run_uninstall(yes),
+        Ok(Command::Help) => {
+            print_help();
+            return Ok(());
+        }
+        Ok(Command::UninstallHelp) => {
+            print_uninstall_help();
+            return Ok(());
+        }
         Err(e) => {
             eprintln!("error: {e}");
             std::process::exit(2);
@@ -820,4 +968,110 @@ fn main() -> io::Result<()> {
 
     hub.shutdown();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::time::SystemTime;
+
+    fn unique_temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "terrapulse_test_{name}_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn parse_uninstall_subcommand_variants() {
+        assert_eq!(
+            parse_args_from(["uninstall".into()]).unwrap(),
+            Command::Uninstall { yes: false }
+        );
+        assert_eq!(
+            parse_args_from(["uninstall".into(), "-y".into()]).unwrap(),
+            Command::Uninstall { yes: true }
+        );
+        assert_eq!(
+            parse_args_from(["uninstall".into(), "--yes".into()]).unwrap(),
+            Command::Uninstall { yes: true }
+        );
+        assert_eq!(
+            parse_args_from(["uninstall".into(), "--help".into()]).unwrap(),
+            Command::UninstallHelp
+        );
+        assert!(parse_args_from(["uninstall".into(), "--bogus".into()]).is_err());
+        assert_eq!(
+            parse_args_from(["--help".into()]).unwrap(),
+            Command::Help
+        );
+    }
+
+    #[test]
+    fn uninstall_binary_respects_confirmation_and_yes_flag() {
+        let dir = unique_temp_dir("confirm");
+        let bin = dir.join("terrapulse");
+        fs::write(&bin, b"binary").unwrap();
+
+        // Declining keeps the binary intact
+        let mut out = Vec::new();
+        let removed =
+            uninstall_binary(&bin, false, false, &mut Cursor::new(b"n\n"), &mut out).unwrap();
+        assert!(!removed);
+        assert!(bin.exists());
+        assert!(String::from_utf8(out).unwrap().contains("Uninstall cancelled."));
+
+        // Empty enter defaults to No
+        let mut out = Vec::new();
+        let removed =
+            uninstall_binary(&bin, false, false, &mut Cursor::new(b"\n"), &mut out).unwrap();
+        assert!(!removed);
+        assert!(bin.exists());
+
+        // Confirming with "y" removes the binary
+        let mut out = Vec::new();
+        let removed =
+            uninstall_binary(&bin, false, false, &mut Cursor::new(b"y\n"), &mut out).unwrap();
+        assert!(removed);
+        assert!(!bin.exists());
+        assert!(String::from_utf8(out).unwrap().contains("has been uninstalled."));
+
+        // -y skips confirmation and removes immediately
+        fs::write(&bin, b"binary").unwrap();
+        let mut out = Vec::new();
+        let removed =
+            uninstall_binary(&bin, true, false, &mut Cursor::new(b""), &mut out).unwrap();
+        assert!(removed);
+        assert!(!bin.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_other_binaries_detects_remaining_copies_on_path() {
+        let dir1 = unique_temp_dir("path1");
+        let dir2 = unique_temp_dir("path2");
+        let bin_name = if cfg!(windows) {
+            "terrapulse.exe"
+        } else {
+            "terrapulse"
+        };
+        let removed = dir1.join(bin_name);
+        let remaining = dir2.join(bin_name);
+        fs::write(&remaining, b"other").unwrap();
+
+        let joined = std::env::join_paths([&dir1, &dir2]).unwrap();
+        let others = find_other_binaries_on_path(&removed, Some(joined.as_os_str()));
+        assert_eq!(others, vec![remaining]);
+
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
+    }
 }
